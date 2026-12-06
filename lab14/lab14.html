@@ -1,0 +1,416 @@
+
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<title>Лабораторная работа №14</title>
+<style>
+body {
+    margin: 0;
+    padding: 25px;
+    background: #151922;
+    color: #e8edf5;
+    font-family: Arial, sans-serif;
+}
+h1 { color: #61b5ff; }
+h2 { color: #8fc8ff; }
+button {
+    background: #1677d2;
+    color: white;
+    border: 0;
+    padding: 12px 22px;
+    margin: 5px;
+    border-radius: 6px;
+    cursor: pointer;
+    font-size: 15px;
+}
+button:hover { background: #095ba8; }
+.cards {
+    display: grid;
+    grid-template-columns: repeat(auto-fit,minmax(160px,1fr));
+    gap: 15px;
+    margin: 20px 0;
+}
+.card {
+    background: #222b3a;
+    padding: 20px;
+    border-radius: 10px;
+}
+.value {
+    color: #61b5ff;
+    font-size: 26px;
+    font-weight: bold;
+}
+.chart {
+    background: #222b3a;
+    padding: 15px;
+    border-radius: 10px;
+    margin: 18px 0;
+}
+canvas {
+    width: 100%;
+    height: 240px;
+}
+table {
+    width: 100%;
+    border-collapse: collapse;
+    background: #222b3a;
+}
+td, th {
+    border: 1px solid #45536a;
+    padding: 12px;
+    text-align: center;
+}
+th { color: #61b5ff; }
+.green { color: #50db86; }
+.red { color: #ff6868; }
+pre {
+    background: #090d13;
+    padding: 15px;
+    white-space: pre-wrap;
+    border-radius: 8px;
+}
+</style>
+</head>
+<body>
+
+<h1>Лабораторная работа №14</h1>
+<h2>Вариант 8 — Медиатека</h2>
+
+<p>Мониторинг производительности NoSQL-подсистемы</p>
+<p>Операция: video_id — просмотр карточки видеозаписи</p>
+
+<button onclick="runMonitoring()">▶ RUN — Запустить мониторинг</button>
+<button onclick="downloadCSV()">Скачать metrics.csv</button>
+
+<div class="cards">
+    <div class="card">
+        <p>Всего запросов</p>
+        <div class="value" id="requests">0</div>
+    </div>
+    <div class="card">
+        <p>Средняя задержка</p>
+        <div class="value" id="average">0 ms</div>
+    </div>
+    <div class="card">
+        <p>P95</p>
+        <div class="value" id="p95">0 ms</div>
+    </div>
+    <div class="card">
+        <p>Error Rate</p>
+        <div class="value" id="errors">0%</div>
+    </div>
+    <div class="card">
+        <p>Throughput</p>
+        <div class="value" id="throughput">0</div>
+    </div>
+</div>
+
+<h2>1. График задержки запросов</h2>
+<div class="chart">
+    <canvas id="latencyChart" width="900" height="260"></canvas>
+</div>
+
+<h2>2. Распределение задержек</h2>
+<div class="chart">
+    <canvas id="histChart" width="900" height="260"></canvas>
+</div>
+
+<h2>3. Успешные и ошибочные запросы</h2>
+<div class="chart">
+    <canvas id="resultChart" width="900" height="260"></canvas>
+</div>
+
+<h2>4. Таблица метрик</h2>
+<table>
+<thead>
+<tr>
+<th>Метрика</th>
+<th>Результат</th>
+<th>Описание</th>
+</tr>
+</thead>
+<tbody id="metricsTable">
+<tr><td colspan="3">Запустите мониторинг</td></tr>
+</tbody>
+</table>
+
+<h2>5. Сравнение трёх запусков</h2>
+<table>
+<thead>
+<tr>
+<th>Запуск</th>
+<th>Запросы</th>
+<th>P50</th>
+<th>P95</th>
+<th>P99</th>
+<th>Error Rate</th>
+</tr>
+</thead>
+<tbody id="runsTable"></tbody>
+</table>
+
+<h2>6. SLO и алерты</h2>
+<div class="card" id="alerts">
+    Ожидание результатов мониторинга...
+</div>
+
+<h2>7. Журнал выполнения</h2>
+<pre id="log">Система готова к запуску.</pre>
+
+<h2>8. Вывод</h2>
+<div class="card" id="conclusion">
+    Результаты появятся после запуска мониторинга.
+</div>
+
+<script>
+const videos = [];
+
+for(let i = 1; i <= 300; i++) {
+    videos.push({
+        video_id: i,
+        title: "Video " + i,
+        category: i % 2 ? "Education" : "Science",
+        views: i * 100
+    });
+}
+
+let measurements = [];
+let runs = [];
+
+function percentile(values, q) {
+    if(!values.length) return 0;
+    const sorted = [...values].sort((a,b)=>a-b);
+    const index = Math.round((sorted.length-1)*q);
+    return sorted[index];
+}
+
+function drawChart(id, values, mode) {
+    const canvas = document.getElementById(id);
+    const ctx = canvas.getContext("2d");
+    const w = canvas.width;
+    const h = canvas.height;
+
+    ctx.clearRect(0,0,w,h);
+    ctx.fillStyle = "#222b3a";
+    ctx.fillRect(0,0,w,h);
+
+    ctx.strokeStyle = "#45536a";
+    ctx.fillStyle = "#ffffff";
+    ctx.font = "13px Arial";
+
+    if(!values.length) return;
+
+    if(mode === "line") {
+        const max = Math.max(...values,1)*1.2;
+        ctx.beginPath();
+        ctx.strokeStyle = "#61b5ff";
+        ctx.lineWidth = 2;
+
+        values.forEach((v,i)=>{
+            const x = 40 + i*(w-70)/Math.max(1,values.length-1);
+            const y = h-30-(v/max)*(h-60);
+            if(i===0) ctx.moveTo(x,y);
+            else ctx.lineTo(x,y);
+        });
+        ctx.stroke();
+        ctx.fillText("Latency (ms)",10,20);
+        ctx.fillText(max.toFixed(2)+" ms",10,42);
+    }
+
+    if(mode === "hist") {
+        const max = Math.max(...values,0.001);
+        const bins = 12;
+        const counts = Array(bins).fill(0);
+
+        values.forEach(v=>{
+            const index = Math.min(bins-1,Math.floor(v/max*bins));
+            counts[index]++;
+        });
+
+        const highest = Math.max(...counts,1);
+
+        counts.forEach((count,i)=>{
+            const barW = (w-80)/bins;
+            const bh = count/highest*(h-70);
+            ctx.fillStyle = "#3c9de8";
+            ctx.fillRect(40+i*barW,h-30-bh,barW-4,bh);
+            ctx.fillStyle = "white";
+            ctx.fillText(count,40+i*barW,h-35-bh);
+        });
+        ctx.fillText("Количество запросов",10,20);
+    }
+
+    if(mode === "bar") {
+        const max = Math.max(...values,1);
+        const labels = ["Успех","Ошибка"];
+        const colors = ["#45c779","#e65e5e"];
+
+        values.forEach((v,i)=>{
+            const x = 180+i*250;
+            const bh = v/max*140;
+            ctx.fillStyle = colors[i];
+            ctx.fillRect(x,h-40-bh,110,bh);
+            ctx.fillStyle = "white";
+            ctx.fillText(labels[i]+": "+v,x,h-15);
+        });
+    }
+}
+
+function runMonitoring() {
+    measurements = [];
+
+    const log = document.getElementById("log");
+    log.textContent = "";
+
+    function write(text) {
+        log.textContent += text + "\n";
+    }
+
+    write("=== LABORATORY WORK №14 ===");
+    write("Variant 8: Media Library");
+    write("Database: lab14_monitoring");
+    write("Collection: videos");
+    write("Synthetic records: "+videos.length);
+    write("Starting measurements...");
+
+    const startAll = performance.now();
+
+    for(let i=0;i<120;i++) {
+        const videoId = Math.floor(Math.random()*300)+1;
+        const start = performance.now();
+
+        // Измеряется чтение карточки из локального
+        // учебного массива, а не из MongoDB.
+        const result = videos.find(v=>v.video_id===videoId);
+
+        const elapsed = performance.now()-start;
+
+        measurements.push({
+            timestamp: new Date().toISOString(),
+            video_id: videoId,
+            latency_ms: Number(elapsed.toFixed(4)),
+            success: result ? 1 : 0
+        });
+    }
+
+    const totalTime = (performance.now()-startAll)/1000;
+
+    const lat = measurements.map(x=>x.latency_ms);
+    const errors = measurements.filter(x=>x.success===0).length;
+    const success = measurements.length-errors;
+    const avg = lat.reduce((a,b)=>a+b,0)/lat.length;
+    const errorRate = errors/measurements.length*100;
+    const throughput = measurements.length/Math.max(totalTime,0.000001);
+
+    const p50 = percentile(lat,.50);
+    const p95 = percentile(lat,.95);
+    const p99 = percentile(lat,.99);
+
+    document.getElementById("requests").textContent=measurements.length;
+    document.getElementById("average").textContent=avg.toFixed(4)+" ms";
+    document.getElementById("p95").textContent=p95.toFixed(4)+" ms";
+    document.getElementById("errors").textContent=errorRate.toFixed(2)+"%";
+    document.getElementById("throughput").textContent=throughput.toFixed(2);
+
+    drawChart("latencyChart",lat,"line");
+    drawChart("histChart",lat,"hist");
+    drawChart("resultChart",[success,errors],"bar");
+
+    document.getElementById("metricsTable").innerHTML=`
+    <tr><td>P50</td><td>${p50.toFixed(4)} ms</td><td>Медианная задержка</td></tr>
+    <tr><td>P95</td><td>${p95.toFixed(4)} ms</td><td>95-й процентиль</td></tr>
+    <tr><td>P99</td><td>${p99.toFixed(4)} ms</td><td>99-й процентиль</td></tr>
+    <tr><td>Average</td><td>${avg.toFixed(4)} ms</td><td>Среднее время ответа</td></tr>
+    <tr><td>Error Rate</td><td>${errorRate.toFixed(2)}%</td><td>Доля ошибок</td></tr>
+    <tr><td>Throughput</td><td>${throughput.toFixed(2)} req/s</td><td>Запросы за секунду</td></tr>
+    <tr><td>Success</td><td>${success}</td><td>Успешные запросы</td></tr>
+    <tr><td>Errors</td><td>${errors}</td><td>Ошибочные запросы</td></tr>
+    `;
+
+    const sloLatency = p95<=200;
+    const sloErrors = errorRate<1;
+
+    document.getElementById("alerts").innerHTML=`
+    <p class="${sloLatency?'green':'red'}">
+    ${sloLatency?'✓':'⚠'} SLO: P95 ≤ 200 ms — ${sloLatency?'ВЫПОЛНЕНО':'НАРУШЕНО'}
+    </p>
+    <p class="${sloErrors?'green':'red'}">
+    ${sloErrors?'✓':'⚠'} SLO: Error Rate < 1% — ${sloErrors?'ВЫПОЛНЕНО':'НАРУШЕНО'}
+    </p>
+    <p>Алерт 1: P95 выше 200 ms в течение 5 минут.</p>
+    <p>Алерт 2: Error Rate выше 1% за 5 минут.</p>
+    <p>Примечание: данный запуск короткий и не проверяет условия в течение 5 минут.</p>
+    `;
+
+    document.getElementById("conclusion").innerHTML=`
+    Выполнено 120 измерений просмотра карточек видеозаписей.
+    Сформирован набор из 300 синтетических видеозаписей.
+    Средняя задержка: ${avg.toFixed(4)} ms.
+    P95: ${p95.toFixed(4)} ms.
+    Error Rate: ${errorRate.toFixed(2)}%.
+    Throughput: ${throughput.toFixed(2)} запросов/сек.
+    Результаты относятся к локальному JavaScript-массиву,
+    а не к серверу MongoDB.
+    `;
+
+    const runNumber=runs.length+1;
+
+    runs.push({
+        number:runNumber,
+        count:measurements.length,
+        p50,p95,p99,errorRate
+    });
+
+    if(runs.length>3) runs.shift();
+
+    document.getElementById("runsTable").innerHTML=
+    runs.map(r=>`
+    <tr>
+    <td>${r.number}</td>
+    <td>${r.count}</td>
+    <td>${r.p50.toFixed(4)}</td>
+    <td>${r.p95.toFixed(4)}</td>
+    <td>${r.p99.toFixed(4)}</td>
+    <td>${r.errorRate.toFixed(2)}%</td>
+    </tr>`).join("");
+
+    write("120 measurements completed.");
+    write("Successful requests: "+success);
+    write("Errors: "+errors);
+    write("P50: "+p50.toFixed(4)+" ms");
+    write("P95: "+p95.toFixed(4)+" ms");
+    write("P99: "+p99.toFixed(4)+" ms");
+    write("Error rate: "+errorRate.toFixed(2)+"%");
+    write("Throughput: "+throughput.toFixed(2)+" req/s");
+    write("Run "+runNumber+" completed.");
+    write("=== MONITORING FINISHED ===");
+}
+
+function downloadCSV() {
+    if(!measurements.length) {
+        alert("Сначала нажмите RUN!");
+        return;
+    }
+
+    let csv="timestamp,video_id,latency_ms,success\n";
+
+    measurements.forEach(m=>{
+        csv+=`${m.timestamp},${m.video_id},${m.latency_ms},${m.success}\n`;
+    });
+
+    const blob=new Blob(["\uFEFF"+csv],{
+        type:"text/csv;charset=utf-8"
+    });
+
+    const url=URL.createObjectURL(blob);
+    const a=document.createElement("a");
+    a.href=url;
+    a.download="metrics.csv";
+    a.click();
+    URL.revokeObjectURL(url);
+}
+</script>
+
+</body>
+</html>
